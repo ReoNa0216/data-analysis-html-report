@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Automated QA auditor for self-contained data-analysis HTML reports (v1.4)."""
+"""Automated QA auditor for self-contained data-analysis HTML reports (v1.5)."""
 import argparse
 import base64
 import json
@@ -10,24 +10,32 @@ from html.parser import HTMLParser
 from pathlib import Path
 
 
-BANNED_SHORTHAND_PATTERNS = [
-    ("人时", r"人时"),
-    ("机时", r"机时(?!间)"),
-    ("综合 h", r"综合\s*h"),
-    ("3 码分池", r"3\s*码分池"),
-    ("5 池 20 轮即具高收益", r"5\s*池\s*20\s*轮即具高收益"),
-    ("排程", r"排程"),
-    ("台架", r"台架"),
-    ("短区组", r"短区组"),
-    ("短峰", r"短峰"),
-    ("尾峰", r"尾峰"),
-    ("光码", r"光码"),
-    ("质谱码", r"质谱码"),
-    ("盲飞", r"盲飞"),
-    ("找峰窗口", r"找峰窗口"),
-    ("落盘", r"落盘"),
-    ("不能直接等同活细胞通量", r"不能直接等同活细胞通量"),
-]
+BANNED_SHORTHAND_PATTERNS = (
+    "硬删", "硬切", "套死", "拉偏", "锐减", "拆解", "洗掉", "落盘", "盲飞",
+    "各自建标", "有效降污", "高尾区", "单步排除", "去双", "排双",
+)
+OPTION_CODE = re.compile(
+    r"((?:方案|(?<![A-Za-z0-9_])(?i:scheme)) *[A-Z](?![A-Za-z0-9_]))"
+    r"(?: *[（(]([^（）()\n]*)[）)])?"
+)
+# ASCII boundaries also catch identifiers directly adjacent to Chinese prose.
+CODE_IDENTIFIER = re.compile(r"\b[a-z][a-z0-9]*(?:_[a-z0-9]+)+\b", re.ASCII)
+URL_OR_DOI = re.compile(
+    r"(?:[a-z][a-z0-9+.-]*://|(?:[a-z0-9-]+\.)+[a-z]{2,}(?::[0-9]+)?[/?#]|10\.[0-9]{4,9}/)"
+    r"[^\s<>\"'，。；：、！？（）【】]+",
+    re.IGNORECASE,
+)
+HIDDEN_STYLE = re.compile(r"(?:^|;)\s*(?:display\s*:\s*none|visibility\s*:\s*hidden)\b", re.IGNORECASE)
+BLOCK_TAGS = {
+    "p", "li", "div", "section", "article", "header", "footer", "aside", "nav",
+    "h1", "h2", "h3", "h4", "h5", "h6", "br", "hr", "th", "td", "caption",
+    "figure", "figcaption", "pre", "dt", "dd", "blockquote",
+}
+VOID_TAGS = {
+    "area", "base", "br", "col", "embed", "hr", "img", "input", "link", "meta",
+    "param", "source", "track", "wbr",
+}
+NON_PROSE_TAGS = {"pre", "code", "a"}
 
 
 def parse_png_metadata(png_bytes: bytes) -> dict:
@@ -59,11 +67,13 @@ class ReportStructureParser(HTMLParser):
 
     def __init__(self):
         super().__init__()
-        self._skip_depth = 0
+        self._skip_tags = []
+        self._non_prose_depth = 0
         self._block_stack = []
         self._current_buf = []
         self.blocks = []
         self.all_visible_text = []
+        self.prose_text = []
 
         self.card_sections = []
         self.eq_displays = 0
@@ -80,28 +90,29 @@ class ReportStructureParser(HTMLParser):
         self._guide_depth = 0
         self.figures = []
 
-    def _classes(self, attrs) -> set:
-        for k, v in attrs:
-            if k == "class" and v:
-                return set(v.split())
-        return set()
-
-    def _attr(self, attrs, name: str):
-        for k, v in attrs:
-            if k == name:
-                return v
-        return None
+    def _text_boundary(self):
+        # Separate adjacent cells/blocks while preserving words split by inline markup.
+        self.all_visible_text.append("\n")
+        self.prose_text.append("\n")
 
     def handle_starttag(self, tag, attrs):
-        if tag in ("style", "script"):
-            self._skip_depth += 1
+        attrs = dict(attrs)
+        if (self._skip_tags or tag in ("style", "script", "template", "title")
+                or "hidden" in attrs or HIDDEN_STYLE.search(attrs.get("style") or "")):
+            if tag not in VOID_TAGS:
+                self._skip_tags.append(tag)
             return
-        if self._skip_depth > 0:
+        if tag in BLOCK_TAGS:
+            self._text_boundary()
+        if tag in VOID_TAGS:
             return
+        if tag in NON_PROSE_TAGS:
+            self._non_prose_depth += 1
+            self.prose_text.append(" ")
 
-        cls = self._classes(attrs)
+        cls = (attrs.get("class") or "").split()
         if tag == "section" and "card" in cls:
-            self.card_sections.append(self._attr(attrs, "id") or f"card_{len(self.card_sections)+1}")
+            self.card_sections.append(attrs.get("id") or f"card_{len(self.card_sections)+1}")
         if "eq-display" in cls:
             self.eq_displays += 1
 
@@ -132,14 +143,19 @@ class ReportStructureParser(HTMLParser):
                     self._cur_fig["guide_boxes"] += 1
         elif "fig-block" in cls:
             self._fig_depth = 1
-            self._cur_fig = {"id": self._attr(attrs, "id") or f"fig_{len(self.figures)+1}", "guides": 0, "guide_boxes": 0}
+            self._cur_fig = {"id": attrs.get("id") or f"fig_{len(self.figures)+1}", "guides": 0, "guide_boxes": 0}
 
     def handle_endtag(self, tag):
-        if tag in ("style", "script") and self._skip_depth > 0:
-            self._skip_depth -= 1
+        if self._skip_tags:
+            if tag == self._skip_tags[-1]:
+                self._skip_tags.pop()
             return
-        if self._skip_depth > 0:
+        if tag in VOID_TAGS:
             return
+        if tag in BLOCK_TAGS:
+            self._text_boundary()
+        if tag in NON_PROSE_TAGS and self._non_prose_depth:
+            self._non_prose_depth -= 1
 
         if tag in ("p", "li") and self._block_stack:
             opened = self._block_stack.pop()
@@ -164,19 +180,24 @@ class ReportStructureParser(HTMLParser):
                 self._cur_fig = None
 
     def handle_data(self, data):
-        if self._skip_depth > 0:
+        if self._skip_tags:
             return
-        self.all_visible_text.append(data)
+        self.all_visible_text.append(re.sub(r"\s+", " ", data))
+        if not self._non_prose_depth:
+            self.prose_text.append(data)
         if self._current_buf:
             self._current_buf[-1].append(data)
         if self._cur_kpi is not None and self._kpi_part is not None:
             self._cur_kpi[self._kpi_part].append(data)
 
 
-def audit_html(html_path: Path, max_block_chars: int = 180, target_web_px: int = 980) -> dict:
+def audit_html(
+    html_path: Path, max_block_chars: int = 180, target_web_px: int = 980, skip_dir_check: bool = False
+) -> dict:
     raw = html_path.read_text(encoding="utf-8")
     parser = ReportStructureParser()
     parser.feed(raw)
+    parser.close()
     visible = "".join(parser.all_visible_text)
 
     checks = []
@@ -313,14 +334,29 @@ def audit_html(html_path: Path, max_block_chars: int = 180, target_web_px: int =
             f"Checked {len(parser.kpis)} KPI card(s); incomplete={len(incomplete_kpis)}.",
         )
 
-    # 10. Compressed jargon & defensive phrasing screen
-    hits = [label for label, pat in BANNED_SHORTHAND_PATTERNS if re.search(pat, visible)]
+    # 10. Cross-domain language checks
+    hits = [term for term in BANNED_SHORTHAND_PATTERNS if term in visible]
     record(
         "plain_language_gate",
         "PASS" if not hits else "WARN",
-        "No flagged shorthand or defensive phrases detected."
-        if not hits
-        else f"Flagged phrase(s) present: {hits}",
+        f"Flagged phrase(s) present: {hits}" if hits else "No flagged shorthand detected.",
+    )
+    # An adjacent parenthesis can define the option. A preference alone cannot.
+    codes = sorted({
+        code for code, label in OPTION_CODE.findall(visible)
+        if label.strip().casefold() in {"", "推荐", "备选", "recommended", "alternative"}
+    })
+    record(
+        "no_bare_option_codes",
+        "WARN" if codes else "PASS",
+        f"Check for same-screen definitions of {codes}." if codes else "No bare option codes detected.",
+    )
+    prose = URL_OR_DOI.sub(" ", "".join(parser.prose_text))
+    fields = sorted({word for word in CODE_IDENTIFIER.findall(prose) if len(word) >= 6})
+    record(
+        "no_leaked_code_identifiers",
+        "WARN" if fields else "PASS",
+        f"Possible internal fields in prose or tables: {fields}." if fields else "No internal field names detected.",
     )
 
     # 11. Structured 4-part figure reading guide check (exactly 1 guide & 4 guide-boxes per fig-block)
@@ -332,6 +368,20 @@ def audit_html(html_path: Path, max_block_chars: int = 180, target_web_px: int =
             f"Figures={len(parser.figures)}; every figure has 1 .fig-guide with 4 .guide-box panels."
             if not bad_figs
             else f"Figures failing 4-part guide check: {bad_figs}",
+        )
+
+    # 12. Only inspect the report's immediate siblings, never the build tree.
+    if not skip_dir_check:
+        artifacts = sorted(
+            item.name for item in html_path.parent.iterdir()
+            if (item.name.lower() in {"figures", "figs", "images"} and item.is_dir())
+            or (item.suffix.lower() in {".png", ".pdf", ".svg"} and item.is_file())
+        )
+        record(
+            "clean_delivery_directory",
+            "WARN" if artifacts else "PASS",
+            f"Move figure artifacts to a separate build directory: {artifacts}."
+            if artifacts else "No figure directories or loose PNG/PDF/SVG files found.",
         )
 
     verdict = "FAIL" if fails > 0 else ("WARN" if warns > 0 else "PASS")
@@ -351,18 +401,22 @@ def audit_html(html_path: Path, max_block_chars: int = 180, target_web_px: int =
 
 
 def main():
-    ap = argparse.ArgumentParser(description="Audit a data-analysis HTML report against skill v1.4 rules.")
+    ap = argparse.ArgumentParser(description="Audit a data-analysis HTML report against skill v1.5 rules.")
     ap.add_argument("html_file", type=Path, help="Path to the HTML report file")
     ap.add_argument("--max-block-chars", type=int, default=180, help="Character threshold for wall-of-text warning")
     ap.add_argument("--target-web-px", type=int, default=980, help="Expected desktop figure container width in px")
+    ap.add_argument("--skip-dir-check", action="store_true", help="Skip the report directory check")
     ap.add_argument("--json", action="store_true", help="Print JSON summary")
     args = ap.parse_args()
 
-    result = audit_html(args.html_file, max_block_chars=args.max_block_chars, target_web_px=args.target_web_px)
+    result = audit_html(
+        args.html_file, max_block_chars=args.max_block_chars, target_web_px=args.target_web_px,
+        skip_dir_check=args.skip_dir_check,
+    )
     if args.json:
         print(json.dumps(result, ensure_ascii=False, indent=2))
     else:
-        print(f"HTML Report Audit (v1.4): {result['verdict']} ({result['bytes']:,} bytes) — {result['file']}")
+        print(f"HTML Report Audit (v1.5): {result['verdict']} ({result['bytes']:,} bytes) — {result['file']}")
         for c in result["checks"]:
             print(f"  [{c['status']:4s}] {c['check']}: {c['detail']}")
         print("  [NOTE] Manual visual checklist:")
